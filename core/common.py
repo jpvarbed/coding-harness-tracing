@@ -21,6 +21,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO, Optional
 
+from core.redaction import DEFAULT_SECRET_VALUES_FILE, load_secret_values, prepare_secret_values, scrub
+
 # ---------------------------------------------------------------------------
 # Environment helper — reads tracing-related env vars with defaults
 # ---------------------------------------------------------------------------
@@ -139,10 +141,15 @@ class _Env:
         ``functools.cached_property`` stores its result in the instance
         ``__dict__``; popping the key forces recomputation. Used by tests (and
         any code that mutates config.json at runtime) to avoid serving stale
-        config. Safe to call when nothing is cached.
+        config. Safe to call when nothing is cached. Also clears redaction
+        caches because secret-scrub settings live under ``logging:``.
         """
         for name in self._CACHED_CONFIG_PROPERTIES:
             self.__dict__.pop(name, None)
+        for name in ("_cached_secret_values", "_secret_scrub_enabled"):
+            cache_clear = getattr(globals().get(name), "cache_clear", None)
+            if cache_clear:
+                cache_clear()
 
     def _resolve_log_flag(self, env_key: str, config_key: str, default: bool) -> bool:
         """env var > config.json `logging.<key>` > default."""
@@ -224,14 +231,66 @@ class _Env:
 env = _Env()
 
 
+@functools.lru_cache(maxsize=1)
+def _secret_scrub_enabled() -> bool:
+    """Return whether secret scrubbing is enabled.
+
+    Cached once per process because hook processes are short-lived. Tests or
+    long-lived callers that mutate ``HARNESS_SECRET_SCRUB`` should call
+    ``env.invalidate_caches()`` before expecting the new value to apply.
+    """
+    raw = os.environ.get("HARNESS_SECRET_SCRUB")
+    if raw is not None:
+        return raw.strip().lower() not in {"0", "false", "no", "off"}
+    return env._logging_config.get("secret_scrub") is not False
+
+
+def _secret_values_file() -> str:
+    raw = os.environ.get("HARNESS_SECRET_VALUES_FILE")
+    if raw:
+        return raw
+    config_path = env._logging_config.get("secret_values_file")
+    if config_path:
+        return str(config_path)
+    return str(DEFAULT_SECRET_VALUES_FILE)
+
+
+@functools.lru_cache(maxsize=1)
+def _cached_secret_values():
+    # Hook processes are short-lived per event, so a one-shot load and matcher
+    # build avoids file I/O and repeated normalization on every span field.
+    return prepare_secret_values(load_secret_values(_secret_values_file()))
+
+
+def _scrub_span_string(value) -> str:
+    try:
+        text = value if isinstance(value, str) else str(value)
+    except Exception:
+        text = ""
+    try:
+        if _secret_scrub_enabled():
+            return scrub(text, _cached_secret_values())
+    except Exception:
+        pass
+    return text
+
+
 def redact_content(allowed: bool, content: str) -> str:
     """Return content if logging is enabled, else a length-only placeholder.
 
     Used to keep size/debugging signal while stripping sensitive payloads
     (prompts, tool arguments, tool output) from exported spans.
     """
-    text = content or ""
+    try:
+        text = content if isinstance(content, str) else ("" if content is None else str(content))
+    except Exception:
+        text = ""
     if allowed:
+        try:
+            if _secret_scrub_enabled():
+                return scrub(text, _cached_secret_values())
+        except Exception:
+            pass
         return text
     return f"<redacted ({len(text)} chars)>"
 
@@ -1075,6 +1134,8 @@ def _to_otlp_attr_value(value) -> dict:
     - float with fractional part → {"doubleValue": v}
     - everything else → {"stringValue": str(v)}
     """
+    if isinstance(value, str):
+        return {"stringValue": _scrub_span_string(value)}
     if isinstance(value, bool):
         return {"boolValue": value}
     if isinstance(value, int):
@@ -1083,7 +1144,7 @@ def _to_otlp_attr_value(value) -> dict:
         if value == int(value):
             return {"intValue": int(value)}
         return {"doubleValue": value}
-    return {"stringValue": str(value)}
+    return {"stringValue": _scrub_span_string(value)}
 
 
 def _attrs_to_otlp(attrs: dict) -> list:
@@ -1132,12 +1193,12 @@ def build_span(
 
     status: dict = {"code": status_code}
     if status_message:
-        status["message"] = status_message
+        status["message"] = _scrub_span_string(status_message)
 
     span_obj = {
         "traceId": trace_id,
         "spanId": span_id,
-        "name": name,
+        "name": _scrub_span_string(name),
         "kind": kind_value,
         "startTimeUnixNano": f"{start}000000",
         "endTimeUnixNano": f"{end}000000",
@@ -1152,8 +1213,10 @@ def build_span(
     return {
         "resourceSpans": [
             {
-                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": service_name}}]},
-                "scopeSpans": [{"scope": {"name": scope_name}, "spans": [span_obj]}],
+                "resource": {
+                    "attributes": [{"key": "service.name", "value": {"stringValue": _scrub_span_string(service_name)}}]
+                },
+                "scopeSpans": [{"scope": {"name": _scrub_span_string(scope_name)}, "spans": [span_obj]}],
             }
         ]
     }

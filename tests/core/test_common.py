@@ -24,11 +24,13 @@ from core.common import (
     error,
     get_target,
     log,
+    redact_content,
     redirect_stderr_to_log_file,
     resolve_backend,
     restore_stderr_from_log_file,
     send_span,
 )
+from core.redaction import REPLACEMENT
 
 # ── Logging tests ──────────────────────────────────────────────────────────
 
@@ -68,6 +70,68 @@ class TestLogging:
         assert len(files) == 1
         data = json.loads(files[0].read_text())
         assert data == {"key": "val"}
+
+
+# ── Secret redaction tests ─────────────────────────────────────────────────
+
+
+class TestRedactContent:
+    @pytest.fixture(autouse=True)
+    def _clear_redaction_caches(self, monkeypatch):
+        from core import common
+
+        monkeypatch.delenv("HARNESS_SECRET_VALUES_FILE", raising=False)
+        monkeypatch.delenv("HARNESS_SECRET_SCRUB", raising=False)
+        env.invalidate_caches()
+        for name in ("_cached_secret_values", "_secret_scrub_enabled"):
+            cache_clear = getattr(getattr(common, name, None), "cache_clear", None)
+            if cache_clear:
+                cache_clear()
+        yield
+        env.invalidate_caches()
+        for name in ("_cached_secret_values", "_secret_scrub_enabled"):
+            cache_clear = getattr(getattr(common, name, None), "cache_clear", None)
+            if cache_clear:
+                cache_clear()
+
+    def test_allowed_content_scrubs_configured_values_and_patterns(self, tmp_path, monkeypatch):
+        values_file = tmp_path / "secret-values"
+        values_file.write_text("FAKE-redact-content-secret\n")
+        monkeypatch.setenv("HARNESS_SECRET_VALUES_FILE", str(values_file))
+
+        result = redact_content(
+            True,
+            "value=FAKE-redact-content-secret token=sk-abcdefghijklmnopqrstuvwxyz",
+        )
+
+        assert result == "value=[REDACTED-SECRET] token=[REDACTED-SECRET]"
+
+    def test_denied_content_keeps_existing_placeholder_behavior(self, tmp_path, monkeypatch):
+        values_file = tmp_path / "secret-values"
+        values_file.write_text("FAKE-redact-content-secret\n")
+        monkeypatch.setenv("HARNESS_SECRET_VALUES_FILE", str(values_file))
+
+        assert redact_content(False, "FAKE-redact-content-secret") == "<redacted (26 chars)>"
+
+    def test_missing_values_file_still_scrubs_patterns(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HARNESS_SECRET_VALUES_FILE", str(tmp_path / "missing"))
+
+        assert redact_content(True, "token=sk-abcdefghijklmnopqrstuvwxyz") == "token=[REDACTED-SECRET]"
+
+    def test_scrubbing_can_be_disabled_by_env(self, tmp_path, monkeypatch):
+        values_file = tmp_path / "secret-values"
+        values_file.write_text("FAKE-redact-content-secret\n")
+        monkeypatch.setenv("HARNESS_SECRET_VALUES_FILE", str(values_file))
+        monkeypatch.setenv("HARNESS_SECRET_SCRUB", "0")
+
+        assert redact_content(True, "FAKE-redact-content-secret") == "FAKE-redact-content-secret"
+
+    def test_secret_values_file_can_come_from_config(self, tmp_path):
+        values_file = tmp_path / "secret-values"
+        values_file.write_text("FAKE-config-secret\n")
+        env.__dict__["_logging_config"] = {"secret_values_file": str(values_file)}
+
+        assert redact_content(True, "value=FAKE-config-secret") == "value=[REDACTED-SECRET]"
 
 
 # ── redirect_stderr_to_log_file tests ──────────────────────────────────────
@@ -514,6 +578,91 @@ class TestResolveKind:
 
 
 class TestBuildSpan:
+    @pytest.fixture(autouse=True)
+    def _clear_redaction_caches(self):
+        env.invalidate_caches()
+        yield
+        env.invalidate_caches()
+
+    def _span(self, result):
+        return result["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+
+    def _attrs_dict(self, span_payload):
+        attrs = self._span(span_payload)["attributes"]
+        return {a["key"]: a["value"] for a in attrs}
+
+    def test_scrubs_direct_string_attrs_centrally(self, tmp_path, monkeypatch):
+        secret = "FAKE-span-direct-secret"
+        values_file = tmp_path / "secret-values"
+        values_file.write_text(f"{secret}\n")
+        monkeypatch.setenv("HARNESS_SECRET_VALUES_FILE", str(values_file))
+        monkeypatch.setattr(env, "custom_attributes", lambda service_name="": {})
+
+        result = build_span(
+            name="t",
+            kind="TOOL",
+            span_id="aa",
+            trace_id="bb",
+            start_ms=1000,
+            end_ms=2000,
+            attrs={
+                "custom.secret": f"value={secret}",
+                "tool.description": f"tool uses {secret}",
+            },
+        )
+
+        attrs = self._attrs_dict(result)
+        assert attrs["custom.secret"] == {"stringValue": f"value={REPLACEMENT}"}
+        assert attrs["tool.description"] == {"stringValue": f"tool uses {REPLACEMENT}"}
+        assert secret not in json.dumps(result)
+
+    def test_scrubs_configured_custom_attribute_values(self, tmp_path, monkeypatch):
+        secret = "FAKE-span-custom-attr-secret"
+        values_file = tmp_path / "secret-values"
+        values_file.write_text(f"{secret}\n")
+        monkeypatch.setenv("HARNESS_SECRET_VALUES_FILE", str(values_file))
+        monkeypatch.setattr(
+            env,
+            "custom_attributes",
+            lambda service_name="": {"custom.secret": f"value={secret}"},
+        )
+
+        result = build_span(
+            name="t",
+            kind="LLM",
+            span_id="aa",
+            trace_id="bb",
+            start_ms=1000,
+            end_ms=2000,
+        )
+
+        attrs = self._attrs_dict(result)
+        assert attrs["custom.secret"] == {"stringValue": f"value={REPLACEMENT}"}
+        assert secret not in json.dumps(result)
+
+    def test_scrubs_span_name_and_status_message(self, tmp_path, monkeypatch):
+        secret = "FAKE-span-name-status-secret"
+        values_file = tmp_path / "secret-values"
+        values_file.write_text(f"{secret}\n")
+        monkeypatch.setenv("HARNESS_SECRET_VALUES_FILE", str(values_file))
+        monkeypatch.setattr(env, "custom_attributes", lambda service_name="": {})
+
+        result = build_span(
+            name=f"turn {secret}",
+            kind="LLM",
+            span_id="aa",
+            trace_id="bb",
+            start_ms=1000,
+            end_ms=2000,
+            status_code=2,
+            status_message=f"failed because {secret}",
+        )
+
+        span = self._span(result)
+        assert span["name"] == f"turn {REPLACEMENT}"
+        assert span["status"] == {"code": 2, "message": f"failed because {REPLACEMENT}"}
+        assert secret not in json.dumps(result)
+
     def test_basic_structure(self):
         result = build_span(
             name="Turn 1",

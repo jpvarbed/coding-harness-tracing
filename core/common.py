@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO, Optional
 
-from core.redaction import DEFAULT_SECRET_VALUES_FILE, load_secret_values, prepare_secret_values, scrub
+from core.redaction import DEFAULT_SECRET_VALUES_FILE, contains_secret, load_secret_values, prepare_secret_values, scrub
 
 # ---------------------------------------------------------------------------
 # Environment helper — reads tracing-related env vars with defaults
@@ -698,6 +698,18 @@ def _extract_span_name(span_dict: dict) -> str:
         return "unknown"
 
 
+def _final_payload_body(payload: dict) -> bytes:
+    """Serialize, scrub, and scan the exact body before network handoff."""
+    serialized = json.dumps(payload)
+    if not _secret_scrub_enabled():
+        return serialized.encode("utf-8")
+    secret_values = _cached_secret_values()
+    serialized = scrub(serialized, secret_values)
+    if contains_secret(serialized, secret_values):
+        raise ValueError("final span payload still contains a secret")
+    return serialized.encode("utf-8")
+
+
 def send_span(span_dict: dict) -> bool:
     """Send a span payload directly to the configured backend.
 
@@ -714,9 +726,6 @@ def send_span(span_dict: dict) -> bool:
             log(f"[dry-run] would send span: {_extract_span_name(span_dict)}")
             return True
 
-        if env.verbose:
-            log(f"span payload: {json.dumps(span_dict)}")
-
         backend = resolve_backend(span_dict)
         target = backend["target"]
 
@@ -726,7 +735,9 @@ def send_span(span_dict: dict) -> bool:
             api_key = backend.get("api_key", "")
             project_identifier = urllib.parse.quote(project, safe="")
             url = f"{endpoint.rstrip('/')}/v1/projects/{project_identifier}/spans"
-            body = json.dumps(_otlp_to_phoenix_payload(span_dict)).encode("utf-8")
+            body = _final_payload_body(_otlp_to_phoenix_payload(span_dict))
+            if env.verbose:
+                log(f"span payload: {body.decode('utf-8')}")
             headers = {"Content-Type": "application/json"}
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
@@ -759,7 +770,9 @@ def send_span(span_dict: dict) -> bool:
             else:
                 url = f"https://{endpoint}/v1/traces"
 
-            body = json.dumps(payload).encode("utf-8")
+            body = _final_payload_body(payload)
+            if env.verbose:
+                log(f"span payload: {body.decode('utf-8')}")
             headers = {
                 "Content-Type": "application/json",
                 "authorization": f"Bearer {api_key}",

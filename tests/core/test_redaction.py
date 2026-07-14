@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from core.redaction import REPLACEMENT, load_secret_values, scrub
+from core.redaction import REPLACEMENT, contains_secret, load_secret_values, scrub
 
 
 def test_load_secret_values_filters_short_blanks_and_orders_longest_first(tmp_path):
@@ -84,6 +84,12 @@ def test_scrub_does_not_scrub_inside_prior_placeholder_but_catches_neighbors():
     assert out.count("[REDACTED-SECRET]") == 3
     assert "abc-canary" not in out
     assert "[REDACTED-[" not in out
+
+
+def test_contains_secret_ignores_safe_placeholder_but_finds_raw_values():
+    assert contains_secret("safe [REDACTED-SECRET]", ["SECRET"]) is False
+    assert contains_secret("unsafe SECRET", ["SECRET"]) is True
+    assert contains_secret("token=sk-abcdefghijklmnopqrstuvwxyz", []) is True
 
 
 def test_load_secret_values_missing_or_unreadable_returns_empty(tmp_path, monkeypatch):

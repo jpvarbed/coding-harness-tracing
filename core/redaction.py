@@ -166,3 +166,23 @@ def scrub(text: str, values) -> str:
         return scrubbed
     except Exception:
         return text if isinstance(text, str) else ""
+
+
+def contains_secret(text: str, values) -> bool:
+    """Return whether text still contains a configured or built-in secret.
+
+    Existing replacement tokens are masked before scanning so a configured
+    value such as ``SECRET`` does not match the safe
+    ``[REDACTED-SECRET]`` placeholder itself. Scanner failures are unsafe and
+    therefore fail closed.
+    """
+    try:
+        if not isinstance(text, str):
+            return True
+        matchers = prepare_secret_values(values)
+        probe = text.replace(REPLACEMENT, "\x00")
+        if any(value in probe for value in matchers.values):
+            return True
+        return any(pattern.search(probe) for pattern in _BUILTIN_PATTERNS)
+    except Exception:
+        return True

@@ -1225,6 +1225,105 @@ class TestSendSpan:
         monkeypatch.setattr("time.sleep", lambda s: sleep_calls.append(s))
         return sleep_calls
 
+    @pytest.mark.parametrize("target", ["arize", "phoenix"])
+    @pytest.mark.parametrize(
+        ("secret", "configured"),
+        [
+            ("FAKE-final-payload-secret", True),
+            ('FAKE-secret-with-"quote"-and-\\backslash', True),
+            ("sk-abcdefghijklmnopqrstuvwxyz", False),
+        ],
+    )
+    @mock.patch("core.common.resolve_backend")
+    @mock.patch("core.common.urllib.request.urlopen")
+    def test_scrubs_final_serialized_payload_before_send(
+        self,
+        mock_urlopen,
+        mock_resolve,
+        target,
+        secret,
+        configured,
+        tmp_path,
+        monkeypatch,
+    ):
+        from core import common
+
+        values_file = tmp_path / "secret-values"
+        values_file.write_text((secret if configured else "FAKE-unrelated-loader-value") + "\n")
+        monkeypatch.setenv("HARNESS_SECRET_VALUES_FILE", str(values_file))
+        monkeypatch.setenv("HARNESS_SECRET_SCRUB", "1")
+        common._cached_secret_values.cache_clear()
+        common._secret_scrub_enabled.cache_clear()
+
+        payload = json.loads(json.dumps(self._SAMPLE_SPAN))
+        span = payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+        span["name"] = f"turn {secret}"
+        span["attributes"].append({"key": "raw.untrusted", "value": {"stringValue": secret}})
+        mock_resolve.return_value = {
+            "target": target,
+            "endpoint": "http://localhost:6006" if target == "phoenix" else "otlp.arize.com:443",
+            "api_key": "test-key",
+            "space_id": "test-space",
+            "project_name": "test-project",
+        }
+        response = mock.MagicMock()
+        response.status = 200
+        response.__enter__ = mock.Mock(return_value=response)
+        response.__exit__ = mock.Mock(return_value=False)
+        mock_urlopen.return_value = response
+
+        assert send_span(payload) is True
+        body = mock_urlopen.call_args[0][0].data.decode("utf-8")
+        assert secret not in body
+        assert json.dumps(secret)[1:-1] not in body
+        assert REPLACEMENT in body
+
+    @pytest.mark.parametrize("target", ["arize", "phoenix"])
+    @pytest.mark.parametrize(
+        ("secret", "configured"),
+        [
+            ("FAKE-unscrubbed-final-secret", True),
+            ('FAKE-secret-with-"quote"-and-\\backslash', True),
+            ("sk-abcdefghijklmnopqrstuvwxyz", False),
+        ],
+    )
+    @mock.patch("core.common.resolve_backend")
+    @mock.patch("core.common.urllib.request.urlopen")
+    @mock.patch("core.common.urllib.request.Request")
+    def test_refuses_send_when_final_payload_scan_still_finds_a_secret(
+        self,
+        mock_request,
+        mock_urlopen,
+        mock_resolve,
+        target,
+        secret,
+        configured,
+        tmp_path,
+        monkeypatch,
+    ):
+        from core import common
+
+        values_file = tmp_path / "secret-values"
+        values_file.write_text((secret if configured else "FAKE-unrelated-loader-value") + "\n")
+        monkeypatch.setenv("HARNESS_SECRET_VALUES_FILE", str(values_file))
+        monkeypatch.setenv("HARNESS_SECRET_SCRUB", "1")
+        common._cached_secret_values.cache_clear()
+        common._secret_scrub_enabled.cache_clear()
+        monkeypatch.setattr("core.common.scrub", lambda text, _values: text)
+        mock_resolve.return_value = {
+            "target": target,
+            "endpoint": "http://localhost:6006" if target == "phoenix" else "otlp.arize.com:443",
+            "api_key": "test-key",
+            "space_id": "test-space",
+            "project_name": "test-project",
+        }
+        payload = json.loads(json.dumps(self._SAMPLE_SPAN))
+        payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["name"] = secret
+
+        assert send_span(payload) is False
+        mock_request.assert_not_called()
+        mock_urlopen.assert_not_called()
+
     def test_dry_run_returns_true(self, monkeypatch):
         """send_span in dry_run mode returns True without sending."""
         monkeypatch.setenv("ARIZE_DRY_RUN", "true")

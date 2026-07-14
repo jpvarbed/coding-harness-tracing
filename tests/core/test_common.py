@@ -24,11 +24,13 @@ from core.common import (
     error,
     get_target,
     log,
+    redact_content,
     redirect_stderr_to_log_file,
     resolve_backend,
     restore_stderr_from_log_file,
     send_span,
 )
+from core.redaction import REPLACEMENT
 
 # ── Logging tests ──────────────────────────────────────────────────────────
 
@@ -68,6 +70,92 @@ class TestLogging:
         assert len(files) == 1
         data = json.loads(files[0].read_text())
         assert data == {"key": "val"}
+
+
+# ── Secret redaction tests ─────────────────────────────────────────────────
+
+
+class TestRedactContent:
+    @pytest.fixture(autouse=True)
+    def _clear_redaction_caches(self, monkeypatch):
+        from core import common
+
+        monkeypatch.delenv("HARNESS_SECRET_VALUES_FILE", raising=False)
+        monkeypatch.delenv("HARNESS_SECRET_SCRUB", raising=False)
+        common._clear_secret_values_snapshot()
+        env.invalidate_caches()
+        for name in ("_cached_secret_values", "_secret_scrub_enabled"):
+            cache_clear = getattr(getattr(common, name, None), "cache_clear", None)
+            if cache_clear:
+                cache_clear()
+        yield
+        common._clear_secret_values_snapshot()
+        env.invalidate_caches()
+        for name in ("_cached_secret_values", "_secret_scrub_enabled"):
+            cache_clear = getattr(getattr(common, name, None), "cache_clear", None)
+            if cache_clear:
+                cache_clear()
+
+    def test_allowed_content_scrubs_configured_values_and_patterns(self, tmp_path, monkeypatch):
+        values_file = tmp_path / "secret-values"
+        values_file.write_text("FAKE-redact-content-secret\n")
+        monkeypatch.setenv("HARNESS_SECRET_VALUES_FILE", str(values_file))
+
+        result = redact_content(
+            True,
+            "value=FAKE-redact-content-secret token=sk-abcdefghijklmnopqrstuvwxyz",
+        )
+
+        assert result == "value=[REDACTED-SECRET] token=[REDACTED-SECRET]"
+
+    def test_denied_content_keeps_existing_placeholder_behavior(self, tmp_path, monkeypatch):
+        values_file = tmp_path / "secret-values"
+        values_file.write_text("FAKE-redact-content-secret\n")
+        monkeypatch.setenv("HARNESS_SECRET_VALUES_FILE", str(values_file))
+
+        assert redact_content(False, "FAKE-redact-content-secret") == "<redacted (26 chars)>"
+
+    def test_missing_values_file_still_scrubs_patterns(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HARNESS_SECRET_VALUES_FILE", str(tmp_path / "missing"))
+
+        assert redact_content(True, "token=sk-abcdefghijklmnopqrstuvwxyz") == "token=[REDACTED-SECRET]"
+
+    def test_scrubbing_can_be_disabled_by_env(self, tmp_path, monkeypatch):
+        values_file = tmp_path / "secret-values"
+        values_file.write_text("FAKE-redact-content-secret\n")
+        monkeypatch.setenv("HARNESS_SECRET_VALUES_FILE", str(values_file))
+        monkeypatch.setenv("HARNESS_SECRET_SCRUB", "0")
+
+        assert redact_content(True, "FAKE-redact-content-secret") == "FAKE-redact-content-secret"
+
+    def test_secret_values_file_can_come_from_config(self, tmp_path):
+        values_file = tmp_path / "secret-values"
+        values_file.write_text("FAKE-config-secret\n")
+        env.__dict__["_logging_config"] = {"secret_values_file": str(values_file)}
+
+        assert redact_content(True, "value=FAKE-config-secret") == "value=[REDACTED-SECRET]"
+
+    def test_installed_snapshot_survives_secret_file_replacement(self, tmp_path, monkeypatch):
+        from core import common
+
+        original = "FAKE-snapshot-original"
+        values_file = tmp_path / "secret-values"
+        values_file.write_text(original + "\n")
+        monkeypatch.setenv("HARNESS_SECRET_VALUES_FILE", str(values_file))
+        common.install_secret_values_snapshot(original + "\n")
+        values_file.write_text("FAKE-replacement-value\n")
+
+        body = common._final_payload_body({"value": original}).decode("utf-8")
+
+        assert original not in body
+        assert REPLACEMENT in body
+
+    @pytest.mark.parametrize("text", ["", "\n", "valid-secret\nabcd\n"])
+    def test_installed_snapshot_rejects_empty_or_mixed_short_values(self, text):
+        from core import common
+
+        with pytest.raises(ValueError):
+            common.install_secret_values_snapshot(text)
 
 
 # ── redirect_stderr_to_log_file tests ──────────────────────────────────────
@@ -514,6 +602,91 @@ class TestResolveKind:
 
 
 class TestBuildSpan:
+    @pytest.fixture(autouse=True)
+    def _clear_redaction_caches(self):
+        env.invalidate_caches()
+        yield
+        env.invalidate_caches()
+
+    def _span(self, result):
+        return result["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+
+    def _attrs_dict(self, span_payload):
+        attrs = self._span(span_payload)["attributes"]
+        return {a["key"]: a["value"] for a in attrs}
+
+    def test_scrubs_direct_string_attrs_centrally(self, tmp_path, monkeypatch):
+        secret = "FAKE-span-direct-secret"
+        values_file = tmp_path / "secret-values"
+        values_file.write_text(f"{secret}\n")
+        monkeypatch.setenv("HARNESS_SECRET_VALUES_FILE", str(values_file))
+        monkeypatch.setattr(env, "custom_attributes", lambda service_name="": {})
+
+        result = build_span(
+            name="t",
+            kind="TOOL",
+            span_id="aa",
+            trace_id="bb",
+            start_ms=1000,
+            end_ms=2000,
+            attrs={
+                "custom.secret": f"value={secret}",
+                "tool.description": f"tool uses {secret}",
+            },
+        )
+
+        attrs = self._attrs_dict(result)
+        assert attrs["custom.secret"] == {"stringValue": f"value={REPLACEMENT}"}
+        assert attrs["tool.description"] == {"stringValue": f"tool uses {REPLACEMENT}"}
+        assert secret not in json.dumps(result)
+
+    def test_scrubs_configured_custom_attribute_values(self, tmp_path, monkeypatch):
+        secret = "FAKE-span-custom-attr-secret"
+        values_file = tmp_path / "secret-values"
+        values_file.write_text(f"{secret}\n")
+        monkeypatch.setenv("HARNESS_SECRET_VALUES_FILE", str(values_file))
+        monkeypatch.setattr(
+            env,
+            "custom_attributes",
+            lambda service_name="": {"custom.secret": f"value={secret}"},
+        )
+
+        result = build_span(
+            name="t",
+            kind="LLM",
+            span_id="aa",
+            trace_id="bb",
+            start_ms=1000,
+            end_ms=2000,
+        )
+
+        attrs = self._attrs_dict(result)
+        assert attrs["custom.secret"] == {"stringValue": f"value={REPLACEMENT}"}
+        assert secret not in json.dumps(result)
+
+    def test_scrubs_span_name_and_status_message(self, tmp_path, monkeypatch):
+        secret = "FAKE-span-name-status-secret"
+        values_file = tmp_path / "secret-values"
+        values_file.write_text(f"{secret}\n")
+        monkeypatch.setenv("HARNESS_SECRET_VALUES_FILE", str(values_file))
+        monkeypatch.setattr(env, "custom_attributes", lambda service_name="": {})
+
+        result = build_span(
+            name=f"turn {secret}",
+            kind="LLM",
+            span_id="aa",
+            trace_id="bb",
+            start_ms=1000,
+            end_ms=2000,
+            status_code=2,
+            status_message=f"failed because {secret}",
+        )
+
+        span = self._span(result)
+        assert span["name"] == f"turn {REPLACEMENT}"
+        assert span["status"] == {"code": 2, "message": f"failed because {REPLACEMENT}"}
+        assert secret not in json.dumps(result)
+
     def test_basic_structure(self):
         result = build_span(
             name="Turn 1",
@@ -1075,6 +1248,111 @@ class TestSendSpan:
         sleep_calls = []
         monkeypatch.setattr("time.sleep", lambda s: sleep_calls.append(s))
         return sleep_calls
+
+    @pytest.mark.parametrize("target", ["arize", "phoenix"])
+    @pytest.mark.parametrize(
+        ("secret", "configured"),
+        [
+            ("FAKE-final-payload-secret", True),
+            ('FAKE-secret-with-"quote"-and-\\backslash', True),
+            ("sk-abcdefghijklmnopqrstuvwxyz", False),
+        ],
+    )
+    @mock.patch("core.common.resolve_backend")
+    @mock.patch("core.common.urllib.request.urlopen")
+    def test_scrubs_final_serialized_payload_before_send(
+        self,
+        mock_urlopen,
+        mock_resolve,
+        target,
+        secret,
+        configured,
+        tmp_path,
+        capsys,
+        monkeypatch,
+    ):
+        from core import common
+
+        values_file = tmp_path / "secret-values"
+        values_file.write_text((secret if configured else "FAKE-unrelated-loader-value") + "\n")
+        monkeypatch.setenv("HARNESS_SECRET_VALUES_FILE", str(values_file))
+        monkeypatch.setenv("HARNESS_SECRET_SCRUB", "1")
+        monkeypatch.setenv("ARIZE_VERBOSE", "true")
+        common._cached_secret_values.cache_clear()
+        common._secret_scrub_enabled.cache_clear()
+
+        payload = json.loads(json.dumps(self._SAMPLE_SPAN))
+        span = payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+        span["name"] = f"turn {secret}"
+        span["attributes"].append({"key": "raw.untrusted", "value": {"stringValue": secret}})
+        mock_resolve.return_value = {
+            "target": target,
+            "endpoint": "http://localhost:6006" if target == "phoenix" else "otlp.arize.com:443",
+            "api_key": "test-key",
+            "space_id": "test-space",
+            "project_name": "test-project",
+        }
+        response = mock.MagicMock()
+        response.status = 200
+        response.__enter__ = mock.Mock(return_value=response)
+        response.__exit__ = mock.Mock(return_value=False)
+        mock_urlopen.return_value = response
+
+        assert send_span(payload) is True
+        body = mock_urlopen.call_args[0][0].data.decode("utf-8")
+        assert secret not in body
+        assert json.dumps(secret)[1:-1] not in body
+        assert REPLACEMENT in body
+        captured = capsys.readouterr().err
+        assert secret not in captured
+        assert json.dumps(secret)[1:-1] not in captured
+        assert REPLACEMENT in captured
+
+    @pytest.mark.parametrize("target", ["arize", "phoenix"])
+    @pytest.mark.parametrize(
+        ("secret", "configured"),
+        [
+            ("FAKE-unscrubbed-final-secret", True),
+            ('FAKE-secret-with-"quote"-and-\\backslash', True),
+            ("sk-abcdefghijklmnopqrstuvwxyz", False),
+        ],
+    )
+    @mock.patch("core.common.resolve_backend")
+    @mock.patch("core.common.urllib.request.urlopen")
+    @mock.patch("core.common.urllib.request.Request")
+    def test_refuses_send_when_final_payload_scan_still_finds_a_secret(
+        self,
+        mock_request,
+        mock_urlopen,
+        mock_resolve,
+        target,
+        secret,
+        configured,
+        tmp_path,
+        monkeypatch,
+    ):
+        from core import common
+
+        values_file = tmp_path / "secret-values"
+        values_file.write_text((secret if configured else "FAKE-unrelated-loader-value") + "\n")
+        monkeypatch.setenv("HARNESS_SECRET_VALUES_FILE", str(values_file))
+        monkeypatch.setenv("HARNESS_SECRET_SCRUB", "1")
+        common._cached_secret_values.cache_clear()
+        common._secret_scrub_enabled.cache_clear()
+        monkeypatch.setattr("core.common.scrub", lambda text, _values: text)
+        mock_resolve.return_value = {
+            "target": target,
+            "endpoint": "http://localhost:6006" if target == "phoenix" else "otlp.arize.com:443",
+            "api_key": "test-key",
+            "space_id": "test-space",
+            "project_name": "test-project",
+        }
+        payload = json.loads(json.dumps(self._SAMPLE_SPAN))
+        payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["name"] = secret
+
+        assert send_span(payload) is False
+        mock_request.assert_not_called()
+        mock_urlopen.assert_not_called()
 
     def test_dry_run_returns_true(self, monkeypatch):
         """send_span in dry_run mode returns True without sending."""

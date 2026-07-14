@@ -21,6 +21,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO, Optional
 
+from core.redaction import DEFAULT_SECRET_VALUES_FILE, contains_secret, load_secret_values, prepare_secret_values, scrub
+
 # ---------------------------------------------------------------------------
 # Environment helper — reads tracing-related env vars with defaults
 # ---------------------------------------------------------------------------
@@ -139,10 +141,15 @@ class _Env:
         ``functools.cached_property`` stores its result in the instance
         ``__dict__``; popping the key forces recomputation. Used by tests (and
         any code that mutates config.json at runtime) to avoid serving stale
-        config. Safe to call when nothing is cached.
+        config. Safe to call when nothing is cached. Also clears redaction
+        caches because secret-scrub settings live under ``logging:``.
         """
         for name in self._CACHED_CONFIG_PROPERTIES:
             self.__dict__.pop(name, None)
+        for name in ("_cached_secret_values", "_secret_scrub_enabled"):
+            cache_clear = getattr(globals().get(name), "cache_clear", None)
+            if cache_clear:
+                cache_clear()
 
     def _resolve_log_flag(self, env_key: str, config_key: str, default: bool) -> bool:
         """env var > config.json `logging.<key>` > default."""
@@ -224,14 +231,93 @@ class _Env:
 env = _Env()
 
 
+@functools.lru_cache(maxsize=1)
+def _secret_scrub_enabled() -> bool:
+    """Return whether secret scrubbing is enabled.
+
+    Cached once per process because hook processes are short-lived. Tests or
+    long-lived callers that mutate ``HARNESS_SECRET_SCRUB`` should call
+    ``env.invalidate_caches()`` before expecting the new value to apply.
+    """
+    raw = os.environ.get("HARNESS_SECRET_SCRUB")
+    if raw is not None:
+        return raw.strip().lower() not in {"0", "false", "no", "off"}
+    return env._logging_config.get("secret_scrub") is not False
+
+
+def _secret_values_file() -> str:
+    raw = os.environ.get("HARNESS_SECRET_VALUES_FILE")
+    if raw:
+        return raw
+    config_path = env._logging_config.get("secret_values_file")
+    if config_path:
+        return str(config_path)
+    return str(DEFAULT_SECRET_VALUES_FILE)
+
+
+_secret_values_snapshot = None
+
+
+def install_secret_values_snapshot(text: str) -> None:
+    """Install one launcher-validated secret snapshot for this hook process."""
+    if not isinstance(text, str):
+        raise ValueError("secret snapshot must be text")
+    values = [line.strip() for line in text.splitlines() if line.strip()]
+    if not values or any(len(value) < 5 for value in values):
+        raise ValueError("secret snapshot is empty or contains an ineligible value")
+    prepared = prepare_secret_values(values)
+    if not prepared.values:
+        raise ValueError("secret snapshot produced no matchers")
+    global _secret_values_snapshot
+    _secret_values_snapshot = prepared
+    _cached_secret_values.cache_clear()
+
+
+def _clear_secret_values_snapshot() -> None:
+    """Clear process-local snapshot state for tests and long-lived callers."""
+    global _secret_values_snapshot
+    _secret_values_snapshot = None
+    _cached_secret_values.cache_clear()
+
+
+@functools.lru_cache(maxsize=1)
+def _cached_secret_values():
+    # Hook processes are short-lived per event, so a one-shot load and matcher
+    # build avoids file I/O and repeated normalization on every span field.
+    if _secret_values_snapshot is not None:
+        return _secret_values_snapshot
+    return prepare_secret_values(load_secret_values(_secret_values_file()))
+
+
+def _scrub_span_string(value) -> str:
+    try:
+        text = value if isinstance(value, str) else str(value)
+    except Exception:
+        text = ""
+    try:
+        if _secret_scrub_enabled():
+            return scrub(text, _cached_secret_values())
+    except Exception:
+        pass
+    return text
+
+
 def redact_content(allowed: bool, content: str) -> str:
     """Return content if logging is enabled, else a length-only placeholder.
 
     Used to keep size/debugging signal while stripping sensitive payloads
     (prompts, tool arguments, tool output) from exported spans.
     """
-    text = content or ""
+    try:
+        text = content if isinstance(content, str) else ("" if content is None else str(content))
+    except Exception:
+        text = ""
     if allowed:
+        try:
+            if _secret_scrub_enabled():
+                return scrub(text, _cached_secret_values())
+        except Exception:
+            pass
         return text
     return f"<redacted ({len(text)} chars)>"
 
@@ -639,6 +725,18 @@ def _extract_span_name(span_dict: dict) -> str:
         return "unknown"
 
 
+def _final_payload_body(payload: dict) -> bytes:
+    """Serialize, scrub, and scan the exact body before network handoff."""
+    serialized = json.dumps(payload)
+    if not _secret_scrub_enabled():
+        return serialized.encode("utf-8")
+    secret_values = _cached_secret_values()
+    serialized = scrub(serialized, secret_values)
+    if contains_secret(serialized, secret_values):
+        raise ValueError("final span payload still contains a secret")
+    return serialized.encode("utf-8")
+
+
 def send_span(span_dict: dict) -> bool:
     """Send a span payload directly to the configured backend.
 
@@ -655,9 +753,6 @@ def send_span(span_dict: dict) -> bool:
             log(f"[dry-run] would send span: {_extract_span_name(span_dict)}")
             return True
 
-        if env.verbose:
-            log(f"span payload: {json.dumps(span_dict)}")
-
         backend = resolve_backend(span_dict)
         target = backend["target"]
 
@@ -667,7 +762,9 @@ def send_span(span_dict: dict) -> bool:
             api_key = backend.get("api_key", "")
             project_identifier = urllib.parse.quote(project, safe="")
             url = f"{endpoint.rstrip('/')}/v1/projects/{project_identifier}/spans"
-            body = json.dumps(_otlp_to_phoenix_payload(span_dict)).encode("utf-8")
+            body = _final_payload_body(_otlp_to_phoenix_payload(span_dict))
+            if env.verbose:
+                log(f"span payload: {body.decode('utf-8')}")
             headers = {"Content-Type": "application/json"}
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
@@ -700,7 +797,9 @@ def send_span(span_dict: dict) -> bool:
             else:
                 url = f"https://{endpoint}/v1/traces"
 
-            body = json.dumps(payload).encode("utf-8")
+            body = _final_payload_body(payload)
+            if env.verbose:
+                log(f"span payload: {body.decode('utf-8')}")
             headers = {
                 "Content-Type": "application/json",
                 "authorization": f"Bearer {api_key}",
@@ -1075,6 +1174,8 @@ def _to_otlp_attr_value(value) -> dict:
     - float with fractional part → {"doubleValue": v}
     - everything else → {"stringValue": str(v)}
     """
+    if isinstance(value, str):
+        return {"stringValue": _scrub_span_string(value)}
     if isinstance(value, bool):
         return {"boolValue": value}
     if isinstance(value, int):
@@ -1083,7 +1184,7 @@ def _to_otlp_attr_value(value) -> dict:
         if value == int(value):
             return {"intValue": int(value)}
         return {"doubleValue": value}
-    return {"stringValue": str(value)}
+    return {"stringValue": _scrub_span_string(value)}
 
 
 def _attrs_to_otlp(attrs: dict) -> list:
@@ -1132,12 +1233,12 @@ def build_span(
 
     status: dict = {"code": status_code}
     if status_message:
-        status["message"] = status_message
+        status["message"] = _scrub_span_string(status_message)
 
     span_obj = {
         "traceId": trace_id,
         "spanId": span_id,
-        "name": name,
+        "name": _scrub_span_string(name),
         "kind": kind_value,
         "startTimeUnixNano": f"{start}000000",
         "endTimeUnixNano": f"{end}000000",
@@ -1152,8 +1253,10 @@ def build_span(
     return {
         "resourceSpans": [
             {
-                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": service_name}}]},
-                "scopeSpans": [{"scope": {"name": scope_name}, "spans": [span_obj]}],
+                "resource": {
+                    "attributes": [{"key": "service.name", "value": {"stringValue": _scrub_span_string(service_name)}}]
+                },
+                "scopeSpans": [{"scope": {"name": _scrub_span_string(scope_name)}, "spans": [span_obj]}],
             }
         ]
     }

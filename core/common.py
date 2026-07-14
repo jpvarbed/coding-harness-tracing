@@ -255,10 +255,37 @@ def _secret_values_file() -> str:
     return str(DEFAULT_SECRET_VALUES_FILE)
 
 
+_secret_values_snapshot = None
+
+
+def install_secret_values_snapshot(text: str) -> None:
+    """Install one launcher-validated secret snapshot for this hook process."""
+    if not isinstance(text, str):
+        raise ValueError("secret snapshot must be text")
+    values = [line.strip() for line in text.splitlines() if line.strip()]
+    if not values or any(len(value) < 5 for value in values):
+        raise ValueError("secret snapshot is empty or contains an ineligible value")
+    prepared = prepare_secret_values(values)
+    if not prepared.values:
+        raise ValueError("secret snapshot produced no matchers")
+    global _secret_values_snapshot
+    _secret_values_snapshot = prepared
+    _cached_secret_values.cache_clear()
+
+
+def _clear_secret_values_snapshot() -> None:
+    """Clear process-local snapshot state for tests and long-lived callers."""
+    global _secret_values_snapshot
+    _secret_values_snapshot = None
+    _cached_secret_values.cache_clear()
+
+
 @functools.lru_cache(maxsize=1)
 def _cached_secret_values():
     # Hook processes are short-lived per event, so a one-shot load and matcher
     # build avoids file I/O and repeated normalization on every span field.
+    if _secret_values_snapshot is not None:
+        return _secret_values_snapshot
     return prepare_secret_values(load_secret_values(_secret_values_file()))
 
 

@@ -82,12 +82,14 @@ class TestRedactContent:
 
         monkeypatch.delenv("HARNESS_SECRET_VALUES_FILE", raising=False)
         monkeypatch.delenv("HARNESS_SECRET_SCRUB", raising=False)
+        common._clear_secret_values_snapshot()
         env.invalidate_caches()
         for name in ("_cached_secret_values", "_secret_scrub_enabled"):
             cache_clear = getattr(getattr(common, name, None), "cache_clear", None)
             if cache_clear:
                 cache_clear()
         yield
+        common._clear_secret_values_snapshot()
         env.invalidate_caches()
         for name in ("_cached_secret_values", "_secret_scrub_enabled"):
             cache_clear = getattr(getattr(common, name, None), "cache_clear", None)
@@ -132,6 +134,28 @@ class TestRedactContent:
         env.__dict__["_logging_config"] = {"secret_values_file": str(values_file)}
 
         assert redact_content(True, "value=FAKE-config-secret") == "value=[REDACTED-SECRET]"
+
+    def test_installed_snapshot_survives_secret_file_replacement(self, tmp_path, monkeypatch):
+        from core import common
+
+        original = "FAKE-snapshot-original"
+        values_file = tmp_path / "secret-values"
+        values_file.write_text(original + "\n")
+        monkeypatch.setenv("HARNESS_SECRET_VALUES_FILE", str(values_file))
+        common.install_secret_values_snapshot(original + "\n")
+        values_file.write_text("FAKE-replacement-value\n")
+
+        body = common._final_payload_body({"value": original}).decode("utf-8")
+
+        assert original not in body
+        assert REPLACEMENT in body
+
+    @pytest.mark.parametrize("text", ["", "\n", "valid-secret\nabcd\n"])
+    def test_installed_snapshot_rejects_empty_or_mixed_short_values(self, text):
+        from core import common
+
+        with pytest.raises(ValueError):
+            common.install_secret_values_snapshot(text)
 
 
 # ── redirect_stderr_to_log_file tests ──────────────────────────────────────

@@ -1268,6 +1268,7 @@ class TestSendSpan:
         secret,
         configured,
         tmp_path,
+        capsys,
         monkeypatch,
     ):
         from core import common
@@ -1276,6 +1277,7 @@ class TestSendSpan:
         values_file.write_text((secret if configured else "FAKE-unrelated-loader-value") + "\n")
         monkeypatch.setenv("HARNESS_SECRET_VALUES_FILE", str(values_file))
         monkeypatch.setenv("HARNESS_SECRET_SCRUB", "1")
+        monkeypatch.setenv("ARIZE_VERBOSE", "true")
         common._cached_secret_values.cache_clear()
         common._secret_scrub_enabled.cache_clear()
 
@@ -1301,6 +1303,10 @@ class TestSendSpan:
         assert secret not in body
         assert json.dumps(secret)[1:-1] not in body
         assert REPLACEMENT in body
+        captured = capsys.readouterr().err
+        assert secret not in captured
+        assert json.dumps(secret)[1:-1] not in captured
+        assert REPLACEMENT in captured
 
     @pytest.mark.parametrize("target", ["arize", "phoenix"])
     @pytest.mark.parametrize(
